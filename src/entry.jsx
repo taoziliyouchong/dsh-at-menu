@@ -109,6 +109,26 @@ const S = {
   },
 }
 
+/** 面板设计上限：与内置菜单一样在 400 的高度处断。 */
+const MAX_PANEL_HEIGHT = 400
+/** 极矮窗口下的兜底高度：留下一排类别与几行候选，面板仍可滚动。 */
+const MIN_PANEL_HEIGHT = 120
+/** 内置菜单给会话头部留的顶部余量（头部 76 + 8）。 */
+const HEADER_CLEARANCE = 84
+
+/**
+ * 面板顶边允许到达的最高处（视口坐标）。
+ * 口径与内置菜单 useAnchoredMaxHeight / overlayTopMargin 一致：桌面框顶部预留
+ * （--dsh-frame-top-clearance，全屏时不算）再加 20，且不低于会话头部的 84。
+ * @returns 顶部安全线的 y 坐标。
+ */
+function topSafeLine() {
+  const root = document.documentElement
+  const clearance = Number.parseFloat(getComputedStyle(root).getPropertyValue('--dsh-frame-top-clearance'))
+  const frame = Number.isNaN(clearance) ? 0 : (root.hasAttribute('data-fullscreen') ? 0 : clearance)
+  return Math.max(HEADER_CLEARANCE, frame + 20)
+}
+
 /** 行首图标：与内置菜单的 ReferenceIconRegular 同一套观感（14px 线性）。 */
 function RowIcon({ kind }) {
   const path = kind === 'folder'
@@ -240,6 +260,20 @@ function rowAtViewportTop(list) {
 }
 
 /**
+ * 让一行在列表视口内可见：只改列表自身的 scrollTop。
+ * 不用 scrollIntoView——它会连外层会话滚动区一起滚，打字刷新时把对话区拽到底部。
+ * @param list - 滚动视口。
+ * @param row - 目标行。
+ */
+function revealRow(list, row) {
+  if (list === null || row === null) return
+  const box = list.getBoundingClientRect()
+  const target = row.getBoundingClientRect()
+  if (target.top < box.top) list.scrollTop -= box.top - target.top
+  else if (target.bottom > box.bottom) list.scrollTop += target.bottom - box.bottom
+}
+
+/**
  * 菜单面板：顶部类别标签（鼠标点选），下面按类别分节列候选。
  * @param props - 槽注入的 menu / headers store 与回投函数。
  * @returns 面板；菜单关闭时 null。
@@ -258,6 +292,14 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
   const restore = useRef(null)
   const prevOpen = useRef(false)
   const prevPath = useRef('')
+  /** 本帧面板的高度上限：底边锚定、只能向上长，超出可用空间就压矮。 */
+  const [panelMax, setPanelMax] = useState(MAX_PANEL_HEIGHT)
+  /** 每个查询串上次停下的位置：打字过滤再删回原文时，列表回到原处。 */
+  const scrollByQuery = useRef(new Map())
+  /** 当前查询串的实时值（滚动事件写记忆时用，避免闭包里的旧值）。 */
+  const queryNow = useRef('')
+  /** 打开后的顶部对齐进度：0 未对齐、1 已对齐等参考源复核、2 完成。 */
+  const topAligned = useRef(0)
 
   // 菜单关掉时把类别筛选清回「全部」：上一次点过的类别不能带进下一次 @
   // （面板常驻在 overlay 槽里，状态不清就会一打 @ 就停在上次那一类）。
@@ -293,13 +335,17 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
     return () => { document.removeEventListener('pointerdown', onPointerDown, true) }
   }, [state.open, onDismiss])
 
-  // 高亮行滚进视野（键盘与鼠标共用同一高亮）。
+  // 高亮行滚进视野（键盘与鼠标共用同一高亮）。只跟高亮本身：菜单刷新（打字过滤、
+  // 源陆续到齐）不该把用户自己滚到的位置拽走；滚动只发生在列表内部，不外溢。
+  const highlightKey = state.open && state.highlight !== null
+    ? `${state.highlight.source}:${state.highlight.index}`
+    : ''
   useEffect(() => {
-    const highlight = state.open ? state.highlight : null
-    if (highlight === null) return
-    listRef.current?.querySelector(`[data-row="${highlight.source}:${highlight.index}"]`)
-      ?.scrollIntoView({ block: 'nearest' })
-  }, [state])
+    if (highlightKey === '') return
+    const list = listRef.current
+    if (list === null) return
+    revealRow(list, list.querySelector(`[data-row="${highlightKey}"]`))
+  }, [highlightKey])
 
   // 官方 reference 源要先 retain 会话、等初次历史打开再问宿主，到得比第三方源晚。
   const referenceGroup = state.groups.find(group => group.source === REFERENCE_SOURCE)
@@ -318,6 +364,26 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
     return () => { document.body.removeAttribute('data-dsh-at-open') }
   }, [ours])
 
+  // 面板底边锚在输入卡上方、只向上生长，只有顶边会撞视口（新会话输入框居中、
+  // 窗口偏矮时尤其明显，顶边会滑进头部甚至出屏）。把高度夹到「面板底边到顶部
+  // 安全线」之间，重测时机与内置菜单一致：菜单状态变化、窗口 resize、页面滚动。
+  useLayoutEffect(() => {
+    if (!ours) return
+    const fit = () => {
+      const el = panelRef.current
+      if (el === null) return
+      const room = el.getBoundingClientRect().bottom - topSafeLine()
+      setPanelMax(Math.min(MAX_PANEL_HEIGHT, Math.max(MIN_PANEL_HEIGHT, room)))
+    }
+    fit()
+    window.addEventListener('resize', fit)
+    window.addEventListener('scroll', fit, true)
+    return () => {
+      window.removeEventListener('resize', fit)
+      window.removeEventListener('scroll', fit, true)
+    }
+  }, [ours, state])
+
   // 列表所在的目录：@ 后路径截到最后一个斜杠（含），根目录为 ''。
   // 下钻与点面包屑返回都只改 query：菜单不关、列表沿用同一个滚动容器。不记位置的话，
   // 上一层滑到哪儿下一层就从哪儿开始（点进靠下的文件夹会直接落到最底下）。
@@ -328,6 +394,16 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
     const slash = query.lastIndexOf('/')
     return slash < 0 ? '' : query.slice(0, slash + 1)
   })()
+
+  /** 当前查询串（含过滤词）：滚动记忆按它分桶。 */
+  const queryKey = state.hit === null ? '' : state.hit.query
+  queryNow.current = queryKey
+
+  // 新一次菜单：查询记忆清空，从顶部开始——上一次停在哪儿不能带进这一次。
+  useLayoutEffect(() => {
+    if (!ours) return
+    scrollByQuery.current.clear()
+  }, [ours])
 
   // 什么时候该定位：菜单刚打开（根目录回顶、进过的文件夹回原位），或菜单内换了目录
   // （下钻 / 点面包屑返回，回到该目录上次的位置；第一次进入从顶部开始）。
@@ -368,6 +444,37 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
     if (row !== null) onHover(row.source, row.index)
   }, [ours, pathKey, referenceGroup, visible, onHover])
 
+  // 过滤变化（打字、删字、源刷新）后把列表放回该查询上次的位置：打字时行变少，
+  // 浏览器会把超界的 scrollTop 夹到底部；删回原文时按记忆回去。夹到合法范围。
+  useLayoutEffect(() => {
+    if (!ours) return
+    if (restore.current !== null) return
+    const list = listRef.current
+    if (list === null || visible.length === 0) return
+    const saved = scrollByQuery.current.get(queryKey)
+    if (saved === undefined) return
+    const max = Math.max(0, list.scrollHeight - list.clientHeight)
+    const top = Math.min(saved, max)
+    if (Math.abs(list.scrollTop - top) > 1) list.scrollTop = top
+  }, [ours, queryKey, visible])
+
+  // 打开对齐：骨架期控制器会把高亮落在先到齐的源（可能排在列表靠后）上，
+  // 参考源到齐后列表就停在那一段，看起来「默认在最底下」。这里显式回顶、
+  // 把高亮停到第一可见行，并在参考源就绪后再复核一次；之后不再干预。
+  useLayoutEffect(() => {
+    if (!ours) {
+      topAligned.current = 0
+      return
+    }
+    const list = listRef.current
+    if (list === null || visible.length === 0) return
+    if (topAligned.current >= 2) return
+    list.scrollTop = 0
+    const first = visible[0]
+    if (first !== undefined) onHover(first.source, first.index)
+    topAligned.current = referencePending ? 1 : 2
+  }, [ours, visible, referencePending, onHover])
+
   if (!ours) return null
 
   // 面包屑只由 reference 源在下钻目录时发布。
@@ -389,7 +496,7 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
   }
 
   return (
-    <div ref={panelRef} style={S.panel} data-dsh-at-menu="">
+    <div ref={panelRef} style={{ ...S.panel, maxHeight: panelMax }} data-dsh-at-menu="">
       {!referencePending && (
         <div style={S.tabs} role="tablist" aria-label="候选类别">
           <button type="button" role="tab" aria-selected={active === null} style={S.tab(active === null)}
@@ -412,8 +519,11 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
       <div ref={listRef} className="dsh-at-scroll" style={S.viewport} role="listbox" aria-label="触发候选"
         onScroll={() => {
           // 随滚随记：换目录 / 关菜单时不必再赶在 DOM 卸载前取一次。
+          // 同时按查询串记一份：打字过滤再删回原文时用它回到原处。
           const list = listRef.current
-          if (list !== null) scrollMemory.current.set(shownPath.current, list.scrollTop)
+          if (list === null) return
+          scrollMemory.current.set(shownPath.current, list.scrollTop)
+          scrollByQuery.current.set(queryNow.current, list.scrollTop)
         }}>
         {referencePending
           ? <><Skeleton /><Skeleton /><Skeleton /></>
