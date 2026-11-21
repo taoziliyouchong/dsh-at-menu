@@ -49,6 +49,8 @@ dsh plugin --profile desktop add dsh-at-menu
   用一条注入样式隐藏内置菜单（`body[data-dsh-at-open] [data-trigger-menu]`），`/` 斜杠菜单保持内置外观。
 - 候选数据、键盘（上下 / 回车 / Esc）、插入动作仍由内置 controller 拥有；面板只订阅它的
   menu store，再把 pick / hover / dismiss 回投回去。
+- 插件类排序：完全命中 ＞ 前缀命中 ＞ 子串命中，同一档里最近选过的 8 个排前面；
+  匹配只看插件名，最近名单存在 localStorage，读不到就退回名字序。
 - 引用以纯文本落进草稿（`@路径`、`@[标题](dsh-session:…)`），宿主侧现有的文本解析链照旧工作。
 - 不联网、不上传任何内容。
 

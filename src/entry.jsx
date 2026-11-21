@@ -156,6 +156,10 @@ function Skeleton() {
 
 /** 插件清单路由。 */
 const PLUGIN_ROUTES = ['/dsh-prompt-shelf/api/plugins']
+/** 最近用过的插件名放在这里；只参与排序，不参与候选集。 */
+const RECENT_KEY = 'dsh-at-menu:recent-plugins'
+/** 最近使用记前 8 个。 */
+const RECENT_MAX = 8
 /** 清单缓存：同一个菜单里每敲一个字都去问一次路由太吵。 */
 let pluginFeed = { at: 0, items: [] }
 
@@ -180,8 +184,51 @@ async function loadPluginItems() {
 }
 
 /**
+ * 读最近用过的插件名。
+ * 存不下、读不回或格式不对都按空处理：排序退回名字序，不清候选。
+ * @returns 名字数组，最近用的在前。
+ */
+function readRecentPlugins() {
+  try {
+    const raw = window.localStorage.getItem(RECENT_KEY)
+    const list = raw === null ? [] : JSON.parse(raw)
+    return Array.isArray(list) ? list.filter((name) => typeof name === 'string' && name !== '') : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 记一次使用：提到最前、去重、留前 8 个。写不进去只影响顺序，不影响候选。
+ * @param name - 选中并插入的插件名。
+ */
+function rememberRecentPlugin(name) {
+  const list = [name, ...readRecentPlugins().filter((item) => item !== name)].slice(0, RECENT_MAX)
+  try {
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify(list))
+  } catch {
+    // 隐私模式或配额满：只少了排序偏好
+  }
+}
+
+/**
+ * 匹配档位：完全命中 0、前缀 1、子串 2；没有查询词时都算 0（只看最近使用与名字）。
+ * @param name - 插件名。
+ * @param keyword - 已小写的查询词。
+ * @returns 0 / 1 / 2。
+ */
+function matchTier(name, keyword) {
+  if (keyword === '') return 0
+  const lower = name.toLowerCase()
+  if (lower === keyword) return 0
+  if (lower.startsWith(keyword)) return 1
+  return 2
+}
+
+/**
  * 内置 @ 源「插件」：把已装插件列成一个分类，清单与常用提示词窗口里「插件」那一类同一份；
- * 选中把 `@插件名` 落到光标处。取不到清单时这一类为空。
+ * 选中把 `@插件名` 落到光标处。排序＝匹配档位（完全＞前缀＞子串）→ 最近用过 → 名字；
+ * 取不到清单时这一类为空。
  */
 function createPluginSource() {
   return {
@@ -191,11 +238,17 @@ function createPluginSource() {
     order: 10,
     async candidates(_session, req) {
       const keyword = String(req.query || '').trim().toLowerCase()
+      const recent = readRecentPlugins()
       return (await loadPluginItems())
         .filter((item) => item && typeof item.name === 'string' && item.name.trim() !== '')
-        .filter((item) => !keyword || item.name.toLowerCase().includes(keyword))
+        .filter((item) => keyword === '' || item.name.toLowerCase().includes(keyword))
+        .map((item) => ({ item, tier: matchTier(item.name, keyword), recent: recent.indexOf(item.name) }))
+        // 名字互不相同的插件名，比较器不会给出相等：顺序稳定、可复现。
+        .sort((a, b) => a.tier - b.tier
+          || (a.recent < 0 ? RECENT_MAX : a.recent) - (b.recent < 0 ? RECENT_MAX : b.recent)
+          || (a.item.name < b.item.name ? -1 : a.item.name > b.item.name ? 1 : 0))
         .slice(0, 40)
-        .map((item) => ({
+        .map(({ item }) => ({
           name: item.name,
           description: item.kind === 'personal' ? '个人插件' : '插件',
           value: item.name,
@@ -203,7 +256,9 @@ function createPluginSource() {
     },
     onPick(pick) {
       const name = String(pick.candidate.value || '')
-      return name ? { text: '@' + name } : undefined
+      if (name === '') return undefined
+      rememberRecentPlugin(name)
+      return { text: '@' + name }
     },
   }
 }
