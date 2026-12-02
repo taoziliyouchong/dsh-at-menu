@@ -17,10 +17,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 
 /** 需要的客户端服务：@ 触发器（菜单数据与键盘都归它）、会话范围、槽。 */
-export const inject = ['inputTriggers', 'sessions', 'slots']
+export const inject = ['inputTriggers', 'sessions', 'slots', 'remote', 'remote.fileReferences']
 
-/** 官方 reference 源的名字（它的候选按 section 分三段）。 */
+/** 官方 reference 源的名字（它的候选里还有子智能体与对话）。 */
 const REFERENCE_SOURCE = 'reference'
+
+/** 本插件自己取的文件源名：它同时是候选里的分节标题。 */
+const FILE_SOURCE = '文件与文件夹'
 
 const S = {
   panel: {
@@ -109,8 +112,8 @@ const S = {
   },
 }
 
-/** 面板设计上限：与内置菜单一样在 400 的高度处断。 */
-const MAX_PANEL_HEIGHT = 400
+/** 面板设计上限：够摆下十几行，实际高度再受可用空间夹。 */
+const MAX_PANEL_HEIGHT = 560
 /** 极矮窗口下的兜底高度：留下一排类别与几行候选，面板仍可滚动。 */
 const MIN_PANEL_HEIGHT = 120
 /** 内置菜单给会话头部留的顶部余量（头部 76 + 8）。 */
@@ -163,23 +166,25 @@ const RECENT_MAX = 8
 /** 清单缓存：同一个菜单里每敲一个字都去问一次路由太吵。 */
 let pluginFeed = { at: 0, items: [] }
 
-/** 读已装插件清单：问插件的本机路由；取不到按空。 */
+/** 读已装插件清单：问插件的本机路由；取不到按空，也不占缓存。 */
 async function loadPluginItems() {
   const now = Date.now()
   if (now - pluginFeed.at < 2000) return pluginFeed.items
   let items = []
+  let fetched = false
   for (const route of PLUGIN_ROUTES) {
     try {
       const url = new URL(route.replace(/^\/+/, ''), document.baseURI)
       const res = await fetch(url.pathname, { headers: { accept: 'application/json' } })
       if (!res.ok) continue
       const data = await res.json().catch(() => null)
-      if (data && data.ok === true && Array.isArray(data.items)) { items = data.items; break }
+      if (data && data.ok === true && Array.isArray(data.items)) { items = data.items; fetched = true; break }
     } catch {
       // 这个路由不通就试下一个
     }
   }
-  pluginFeed = { at: now, items }
+  // 没取到就不占缓存：多半是路由当时还没起来，下一次打开要能马上再试。
+  pluginFeed = { at: fetched ? now : 0, items }
   return items
 }
 
@@ -247,7 +252,6 @@ function createPluginSource() {
         .sort((a, b) => a.tier - b.tier
           || (a.recent < 0 ? RECENT_MAX : a.recent) - (b.recent < 0 ? RECENT_MAX : b.recent)
           || (a.item.name < b.item.name ? -1 : a.item.name > b.item.name ? 1 : 0))
-        .slice(0, 40)
         .map(({ item }) => ({
           name: item.name,
           description: item.kind === 'personal' ? '个人插件' : '插件',
@@ -264,6 +268,97 @@ function createPluginSource() {
 }
 
 /**
+ * 把一条文件引用落成 @ 文本：目录带尾斜杠，路径含空白或引号时用 @"…"。
+ * @param path - 工作区相对路径。
+ * @param kind - file 或 directory。
+ * @param quoted - 当前 token 已经是引号形式。
+ * @returns 插入用的 mention 文本。
+ */
+function fileMention(path, kind, quoted) {
+  const text = kind === 'directory' ? `${path.replace(/\/+$/, '')}/` : path
+  return quoted === true || /[\s"]/.test(text) ? `@"${text}"` : `@${text}`
+}
+
+/**
+ * 认回本插件写进候选 value 的载荷。
+ * @param value - 候选的 value 字符串。
+ * @returns 文件载荷，认不出时 undefined。
+ */
+function parsePickValue(value) {
+  if (typeof value !== 'string' || value === '') return undefined
+  try {
+    const parsed = JSON.parse(value)
+    return parsed !== null && typeof parsed === 'object' && parsed.kind === 'file' ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 「文件与文件夹」源：直接问宿主列目录——空查询是一次 readdir，带斜杠的查询列的是那一层，
+ * 不等内置 reference 源把文件与会话合在一个回包里回，所以根目录能先出来。
+ * @param remote - ctx.remote.fileReferences 宿主 namespace。
+ * @returns @ 源。
+ */
+function createFileSource(remote) {
+  return {
+    trigger: '@',
+    name: FILE_SOURCE,
+    // -1：排在官方 reference（0）之前，文件与文件夹永远是列表第一段。
+    order: -1,
+    showGroupTitle: false,
+    async candidates(session, req) {
+      if (remote === undefined) return []
+      let result
+      try {
+        result = await remote.list(session.sessionId, req.query, req.signal)
+      } catch {
+        return []
+      }
+      if (result === null || typeof result !== 'object' || result.ok !== true) return []
+      if (!Array.isArray(result.value)) return []
+      const quoted = req.quoted === true
+      const rows = []
+      for (const entry of result.value) {
+        if (entry === null || typeof entry !== 'object' || typeof entry.path !== 'string') continue
+        const directory = entry.kind === 'directory'
+        const slash = entry.path.lastIndexOf('/')
+        const name = entry.path.slice(slash + 1)
+        const mention = fileMention(entry.path, entry.kind, quoted)
+        rows.push({
+          name: directory ? `${name}/` : name,
+          ...(slash > 0 ? { description: entry.path.slice(0, slash) } : {}),
+          icon: directory ? 'folder' : 'file',
+          section: FILE_SOURCE,
+          value: JSON.stringify({ kind: 'file', fileKind: entry.kind, label: name, mention }),
+          ...(directory ? { drill: true } : {}),
+        })
+      }
+      return rows
+    },
+    onPick(pick) {
+      const value = parsePickValue(pick.candidate.value)
+      if (value === undefined) return undefined
+      if (pick.action === 'drill') return { text: value.mention, continue: true }
+      return {
+        insert: {
+          source: REFERENCE_SOURCE,
+          ref: value.mention,
+          label: value.fileKind === 'directory' ? `${value.label}/` : value.label,
+          appearance: value.fileKind === 'directory' ? 'folder' : 'file',
+          clipboardText: value.mention,
+        },
+      }
+    },
+    // 与官方 reference 源同一套 codec：引用原样序列化。
+    codec: {
+      clipboardText: ref => ref,
+      serialize: ref => Promise.resolve(ref),
+    },
+  }
+}
+
+/**
  * 把 controller 的 groups 摊平成「带原 source / 原 index 的行」，并算上每行的类别。
  * 类别取行自身的 section（官方 reference 给的就是「文件与文件夹 / 子智能体 / 对话」）；
  * 没有 section 的源（第三方扩展）用源名。
@@ -271,13 +366,22 @@ function createPluginSource() {
  * @returns { label, rows }：标签顺序 = 行里首次出现的顺序。
  */
 function project(groups) {
+  // 类别顺序定死：文件与文件夹（本插件自己取的源，其次官方 reference 源）永远在最前。
+  const rank = (source) => (source === FILE_SOURCE ? 0 : source === REFERENCE_SOURCE ? 1 : 2)
+  const ordered = [...groups].sort((a, b) => rank(a.source) - rank(b.source))
+  // 文件行由本插件自己取：内置 reference 源里同样的文件／文件夹行在这里收起，只留它的子智能体与对话；
+  // 只有本插件那一路真的给出文件行时才收起，它没取到（失败或还没回）时照旧显示内置的行，保住退路。
+  const ownFiles = groups.some(group => group.source === FILE_SOURCE
+    && group.status === 'ready' && group.items.length > 0)
   const rows = []
-  for (const group of groups) {
+  for (const group of ordered) {
     // 刷新中的组保留上一批候选（与内置菜单一致：pending 但有旧行就继续显示），
     // 别让一次重新查询把文件与会话整片清空。
     if (group.items.length === 0) continue
     for (let index = 0; index < group.items.length; index += 1) {
       const item = group.items[index]
+      if (ownFiles && group.source === REFERENCE_SOURCE
+        && (item.icon === 'file' || item.icon === 'folder')) continue
       rows.push({
         source: group.source,
         index,
@@ -355,6 +459,8 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
   const queryNow = useRef('')
   /** 打开后的顶部对齐进度：0 未对齐、1 已对齐等参考源复核、2 完成。 */
   const topAligned = useRef(0)
+  /** 上次由面板放上去的高亮行（source:index）：用户没动它才在参考源到齐时再对齐一次。 */
+  const alignedKey = useRef('')
 
   // 菜单关掉时把类别筛选清回「全部」：上一次点过的类别不能带进下一次 @
   // （面板常驻在 overlay 槽里，状态不清就会一打 @ 就停在上次那一类）。
@@ -402,12 +508,13 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
     revealRow(list, list.querySelector(`[data-row="${highlightKey}"]`))
   }, [highlightKey])
 
-  // 官方 reference 源要先 retain 会话、等初次历史打开再问宿主，到得比第三方源晚。
+  // 官方 reference 源现在只提供子智能体与对话：它要先 retain 会话、等初次历史打开再问宿主，到得最晚。
   const referenceGroup = state.groups.find(group => group.source === REFERENCE_SOURCE)
-  // 只在「首次加载、还没有旧行」时用骨架占住列表：刷新期间旧行继续显示，不整片消失。
-  const referencePending = referenceGroup !== undefined && referenceGroup.status === 'pending'
-    && referenceGroup.items.length === 0
-  // 这组被 controller 整组丢掉（这次查询失败）时留一句提示，别让「文件与会话」无声消失。
+  // 列表只等自己这一路：文件行没到时用骨架顶住；内置那一路的会话晚到就晚到，不压着文件与插件。
+  const fileGroup = state.groups.find(group => group.source === FILE_SOURCE)
+  const filesPending = fileGroup !== undefined && fileGroup.status === 'pending'
+    && fileGroup.items.length === 0
+  // 会话那一路被 controller 整组丢掉（这次查询失败）时留一句提示。
   const referenceGone = referenceGroup === undefined && state.groups.length > 0
 
   // 只有 @ 菜单由本面板接管；`/` 菜单保持内置外观。
@@ -513,22 +620,31 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
     if (Math.abs(list.scrollTop - top) > 1) list.scrollTop = top
   }, [ours, queryKey, visible])
 
-  // 打开对齐：骨架期控制器会把高亮落在先到齐的源（可能排在列表靠后）上，
-  // 参考源到齐后列表就停在那一段，看起来「默认在最底下」。这里显式回顶、
-  // 把高亮停到第一可见行，并在参考源就绪后再复核一次；之后不再干预。
+  // 打开对齐：先把高亮停到眼前第一行、列表回顶；参考源随后到齐时再复核一次。
+  // 复核只在上一次放上去的还是同一条行时做——用户自己点过、按过方向键就不再拽回去。
   useLayoutEffect(() => {
     if (!ours) {
       topAligned.current = 0
+      alignedKey.current = ''
       return
     }
     const list = listRef.current
     if (list === null || visible.length === 0) return
     if (topAligned.current >= 2) return
-    list.scrollTop = 0
+    if (topAligned.current === 1 && state.highlight !== null) {
+      const shown = `${state.highlight.source}:${state.highlight.index}`
+      if (shown !== alignedKey.current) {
+        topAligned.current = 2
+        return
+      }
+    }
     const first = visible[0]
-    if (first !== undefined) onHover(first.source, first.index)
-    topAligned.current = referencePending ? 1 : 2
-  }, [ours, visible, referencePending, onHover])
+    if (first === undefined) return
+    list.scrollTop = 0
+    onHover(first.source, first.index)
+    alignedKey.current = `${first.source}:${first.index}`
+    topAligned.current = filesPending ? 1 : 2
+  }, [ours, visible, filesPending, onHover, state.highlight])
 
   if (!ours) return null
 
@@ -552,7 +668,7 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
 
   return (
     <div ref={panelRef} style={{ ...S.panel, maxHeight: panelMax }} data-dsh-at-menu="">
-      {!referencePending && (
+      {!filesPending && (
         <div style={S.tabs} role="tablist" aria-label="候选类别">
           <button type="button" role="tab" aria-selected={active === null} style={S.tab(active === null)}
             onMouseDown={ev => { ev.preventDefault(); choose(null) }}>全部</button>
@@ -580,7 +696,7 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
           scrollMemory.current.set(shownPath.current, list.scrollTop)
           scrollByQuery.current.set(queryNow.current, list.scrollTop)
         }}>
-        {referencePending
+        {filesPending
           ? <><Skeleton /><Skeleton /><Skeleton /></>
           : sections.map(section => (
           <div key={section.label}>
@@ -617,11 +733,11 @@ export function AtMenuPanel({ menu, headers, onPick, onCrumb, onHover, onDismiss
             })}
           </div>
         ))}
-        {!referencePending && visible.length === 0 && active !== null
+        {!filesPending && visible.length === 0 && active !== null
           ? <div style={S.pending}>这一类没有候选</div>
           : null}
-        {referenceGone && !referencePending
-          ? <div style={S.pending}>文件与会话这次没加载出来——Esc 关掉重开一次 @ 会对它重试</div>
+        {referenceGone && !filesPending
+          ? <div style={S.pending}>会话这次没加载出来——Esc 关掉重开一次 @ 会对它重试</div>
           : null}
       </div>
     </div>
@@ -669,6 +785,19 @@ export function apply(ctx) {
   }, AtMenuPanel))
 
   ctx.effect(() => () => style.remove(), 'dsh-at-menu: styles')
+
+  // 预热：清单第一次打开时要现取一次路由，趁插件加载先取掉，第一次按 @ 就能直接筛。
+  ctx.effect(() => { loadPluginItems().catch(() => {}) }, 'dsh-at-menu: 预热插件清单')
+
+  // 「文件与文件夹」由本插件自己取（宿主直接列目录）：根目录先出，不跟内置那一路的会话捆在一起等。
+  ctx.effect(() => {
+    try {
+      return ctx.inputTriggers.registerSource(createFileSource(ctx.remote?.fileReferences))
+    } catch (error) {
+      console.warn('[dsh-at-menu] 文件与文件夹源注册失败（同名源已被占用）', error)
+      return () => {}
+    }
+  }, 'dsh-at-menu: 文件 source')
 
   // 内置「插件」分类：清单取自常用提示词插件的本机路由（与窗口里「插件」那一类同一份），
   // 不依赖别的插件往 @ 里注册源；取不到清单时这一类自然为空。
