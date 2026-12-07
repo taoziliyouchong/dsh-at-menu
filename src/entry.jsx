@@ -268,15 +268,21 @@ function createPluginSource() {
 }
 
 /**
- * 把一条文件引用落成 @ 文本：目录带尾斜杠，路径含空白或引号时用 @"…"。
+ * 把一条文件引用落成 @ 文本：目录带尾斜杠，路径含空白时用引号。
+ * 目录的引号必须保持打开（只写开引号，不补收尾引号）——输入框的 @ 语法靠这个开引号
+ * 把「还在补全的目录」认回来；补上收尾引号，这层目录就成了已完成引用，下一级列不出来。
+ * 文件才闭合引号。路径含引号或控制字符时语法表示不了，返回 undefined。
  * @param path - 工作区相对路径。
  * @param kind - file 或 directory。
  * @param quoted - 当前 token 已经是引号形式。
- * @returns 插入用的 mention 文本。
+ * @returns 插入用的 mention 文本；表示不了时 undefined。
  */
 function fileMention(path, kind, quoted) {
   const text = kind === 'directory' ? `${path.replace(/\/+$/, '')}/` : path
-  return quoted === true || /[\s"]/.test(text) ? `@"${text}"` : `@${text}`
+  if (/[\u0000-\u001f\u007f-\u009f"]/u.test(text)) return undefined
+  const quote = quoted === true || /\s/u.test(text)
+  if (!quote) return `@${text}`
+  return kind === 'directory' ? `@"${text}` : `@"${text}"`
 }
 
 /**
@@ -325,6 +331,7 @@ function createFileSource(remote) {
         const slash = entry.path.lastIndexOf('/')
         const name = entry.path.slice(slash + 1)
         const mention = fileMention(entry.path, entry.kind, quoted)
+        if (mention === undefined) continue
         rows.push({
           name: directory ? `${name}/` : name,
           ...(slash > 0 ? { description: entry.path.slice(0, slash) } : {}),
